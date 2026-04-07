@@ -4,4 +4,4 @@ python3 -m venv .venv
 
 source .venv/bin/activate
 
-pip install python-can
+pip install python-can cantools

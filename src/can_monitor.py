@@ -12,8 +12,10 @@ import signal
 
 import can
 import asyncio
+import cantools
 
 import threading
+import glob as glob_mod
 
 # 순환 GC 비활성화 — 포워딩 실시간성 확보 (참조 카운팅으로 메모리 해제)
 gc.disable()
@@ -81,12 +83,20 @@ class CAN_BusNode():
         self.listener = {}
         self.notifiler = {}
 
+        # DBC Decode
+        self.dbc_files = []          # 검색된 DBC 파일 경로 리스트
+        self.dbc = None              # 현재 로드된 cantools.Database
+        self.dbc_path = None         # 현재 로드된 DBC 파일 경로
+        self.decode_enabled = False  # 'd' 토글
+
         # 모니터 디스플레이
         self.monitor_data = {}       # {ch: {arb_id: msg}}
         self.monitor_enabled = True  # 'm' 토글
         self.status_msgs = []        # 하단 상태 메시지 버퍼
         self.cmd_prompt = ""         # 현재 커맨드 프롬프트 표시
-        self._term_size = os.get_terminal_size()  # 터미널 크기 추적
+        self.scroll_offset = 0       # 스크롤 위치
+        self.filter_ids = None       # ID 필터 (None=전체, set={0x100, 0x101, ...})
+        self.filter_ch = None        # 채널 필터 (None=전체, "channel0" 등)
         self._lock = threading.Lock()
 
         # 스크립트 위치 기준으로 config 경로 결정
@@ -133,7 +143,10 @@ class CAN_BusNode():
             status_copy = list(self.status_msgs)
 
         lines = []
-        lines.append("=== CAN Bus Monitor ===")
+        dbc_info = ""
+        if self.dbc_path:
+            dbc_info = f"  |  DBC: {os.path.basename(self.dbc_path)} [{'ON' if self.decode_enabled else 'OFF'}]"
+        lines.append(f"=== CAN Bus Monitor ==={dbc_info}")
 
         if self.user_logger:
             state_map = {ToggleLogger.STOPPED: "STOPPED",
@@ -143,12 +156,53 @@ class CAN_BusNode():
             lines.append(f" User Log: {ch_states}")
         lines.append("")
 
+        try:
+            cols = os.get_terminal_size().columns
+        except OSError:
+            cols = 80
+
+        # 필터 정보 표시
+        filter_info = []
+        if self.filter_ch:
+            filter_info.append(f"ch={self.filter_ch}")
+        if self.filter_ids:
+            filter_info.append(f"id={','.join(f'0x{i:03X}' for i in sorted(self.filter_ids))}")
+        if filter_info:
+            lines.append(f" Filter: {' | '.join(filter_info)}")
+
         for ch in sorted(snapshot.keys()):
-            lines.append(f"--- {ch} ({len(snapshot[ch])} IDs) ---")
-            for arb_id in sorted(snapshot[ch].keys()):
+            if self.filter_ch and ch != self.filter_ch:
+                continue
+            visible_ids = sorted(snapshot[ch].keys())
+            if self.filter_ids:
+                visible_ids = [i for i in visible_ids if i in self.filter_ids]
+            lines.append(f"--- {ch} ({len(visible_ids)} IDs) ---")
+            for arb_id in visible_ids:
                 msg = snapshot[ch][arb_id]
                 fd = "FD" if msg.is_fd else "  "
-                lines.append(f"  {fd} 0x{arb_id:03X}  [{msg.dlc:2d}]  {msg.data.hex(' ')}")
+                decoded = self._decode_msg(msg)
+                if decoded:
+                    # DBC 메시지 이름 찾기
+                    try:
+                        msg_name = self.dbc.get_message_by_frame_id(arb_id).name
+                    except KeyError:
+                        msg_name = "?"
+                    lines.append(f"  {fd} 0x{arb_id:03X}  [{msg.dlc:2d}]  {msg.data.hex(' ')}")
+                    lines.append(f"  {msg_name}:")
+                    # 시그널을 터미널 폭에 맞게 줄바꿈
+                    row = "    "
+                    for k, v in decoded.items():
+                        entry = f"{k}={v}"
+                        if len(row) + len(entry) + 3 > cols:
+                            lines.append(row)
+                            row = "    "
+                        if len(row) > 4:
+                            row += " | "
+                        row += entry
+                    if len(row) > 4:
+                        lines.append(row)
+                else:
+                    lines.append(f"  {fd} 0x{arb_id:03X}  [{msg.dlc:2d}]  {msg.data.hex(' ')}")
             lines.append("")
 
         if status_copy:
@@ -188,14 +242,14 @@ class CAN_BusNode():
         monitor_key = "'m'=monitor on" if not self.monitor_enabled else "'m'=monitor off"
         lines = []
         lines.append("--- Command ---")
-        lines.append(f"'l'=start 'p'=pause 'r'=resume 'x'=stop {monitor_key}  Ctrl+C=exit")
+        lines.append(f"'l'=start 'p'=pause 'r'=resume 'x'=stop {monitor_key} 'db'=dbc 'd'=decode 'ft'=filter  Ctrl+C=exit")
         if self.cmd_prompt:
             lines.append(self.cmd_prompt)
         lines.append("")
         return lines
 
     def _render(self, body_lines, footer_lines):
-        """body + footer를 터미널에 출력 (높이 초과 시 body 위를 자름)"""
+        """body + footer를 터미널에 출력 (스크롤 오프셋 적용)"""
         try:
             cols, rows = os.get_terminal_size()
         except OSError:
@@ -205,25 +259,39 @@ class CAN_BusNode():
             return max(1, (len(line) + cols - 1) // cols) if line else 1
 
         max_rows = rows - 1
-
         footer_total = sum(calc_rows(l) for l in footer_lines)
         body_budget = max_rows - footer_total
 
+        # 스크롤 오프셋 범위 제한
+        total_body = len(body_lines)
+        max_offset = max(0, total_body - body_budget)
+        self.scroll_offset = max(0, min(self.scroll_offset, max_offset))
+
+        # 오프셋부터 body_budget만큼 표시
+        visible = body_lines[self.scroll_offset:]
         body_output = []
         body_used = 0
-        for line in reversed(body_lines):
+        for line in visible:
             line_rows = calc_rows(line)
             if body_used + line_rows > body_budget:
                 break
             body_output.append(line)
             body_used += line_rows
-        body_output.reverse()
+
+        # 스크롤 표시
+        if total_body > body_budget:
+            scroll_info = f" [{self.scroll_offset + 1}-{self.scroll_offset + len(body_output)}/{total_body}] ↑↓=scroll PgUp/PgDn"
+        else:
+            scroll_info = ""
 
         output = "\033[H"
         for line in body_output:
             output += line + "\033[K\n"
-        for line in footer_lines:
-            output += line + "\033[K\n"
+        for i, line in enumerate(footer_lines):
+            if i == 0 and scroll_info:
+                output += line + scroll_info + "\033[K\n"
+            else:
+                output += line + "\033[K\n"
         output += "\033[J"
 
         sys.stdout.write(output)
@@ -248,6 +316,55 @@ class CAN_BusNode():
         self.monitor_enabled = not self.monitor_enabled
         self.add_status(f"[INFO] Monitor {'ON' if self.monitor_enabled else 'OFF'}")
         self.render_now()
+
+    # ── DBC Decode ──
+
+    def dbc_find(self, search_path):
+        """지정 경로에서 .dbc 파일 검색"""
+        self.dbc_files = []
+        search_dir = Path(search_path).expanduser()
+        if not search_dir.exists():
+            self.add_status(f"[WARN] Path not found: {search_path}")
+            return
+        for root, _, files in os.walk(search_dir):
+            for f in files:
+                if f.endswith('.dbc'):
+                    self.dbc_files.append(os.path.join(root, f))
+        self.dbc_files.sort()
+        self.add_status(f"[DBC] Found {len(self.dbc_files)} .dbc files in {search_path}")
+
+    def dbc_load(self, path):
+        """DBC 파일 로드"""
+        try:
+            self.dbc = cantools.database.load_file(path)
+            self.dbc_path = path
+            self.add_status(f"[DBC] Loaded: {os.path.basename(path)} ({len(self.dbc.messages)} messages)")
+        except Exception as e:
+            self.add_status(f"[ERROR] DBC load failed: {e}")
+
+    def dbc_unload(self):
+        """DBC 파일 언로드"""
+        self.dbc = None
+        self.dbc_path = None
+        self.decode_enabled = False
+        self.add_status("[DBC] Unloaded")
+
+    def toggle_decode(self):
+        """Decode on/off 토글"""
+        if not self.dbc:
+            self.add_status("[WARN] No DBC loaded. Use 'db' to load first.")
+            return
+        self.decode_enabled = not self.decode_enabled
+        self.add_status(f"[DBC] Decode {'ON' if self.decode_enabled else 'OFF'}")
+
+    def _decode_msg(self, msg):
+        """메시지를 DBC로 디코드. 실패 시 None 반환."""
+        if not self.dbc or not self.decode_enabled:
+            return None
+        try:
+            return self.dbc.decode_message(msg.arbitration_id, msg.data)
+        except (KeyError, cantools.database.DecodeError):
+            return None
 
     # ── CAN 설정 ──
 
@@ -448,22 +565,39 @@ class CAN_BusNode():
         return log_file_path
 
 
+KEY_UP = '\x1b[A'
+KEY_DOWN = '\x1b[B'
+KEY_PGUP = '\x1b[5~'
+KEY_PGDN = '\x1b[6~'
+
 def raw_input_char():
-    """터미널에서 문자 1개를 즉시 읽기 (에코 없음)"""
+    """터미널에서 문자 1개 또는 escape sequence를 읽기 (에코 없음)"""
     import termios
     import tty
+    import select
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     try:
         tty.setcbreak(fd)
         ch = sys.stdin.read(1)
+        # escape sequence 처리 (화살표, Page Up/Down)
+        if ch == '\x1b':
+            if select.select([fd], [], [], 0.05)[0]:
+                ch += sys.stdin.read(1)
+                if ch[-1] == '[':
+                    if select.select([fd], [], [], 0.05)[0]:
+                        ch += sys.stdin.read(1)
+                        # Page Up/Down: \x1b[5~ / \x1b[6~
+                        if ch[-1] in ('5', '6'):
+                            if select.select([fd], [], [], 0.05)[0]:
+                                ch += sys.stdin.read(1)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
     return ch
 
 
 def read_line(node, header="", prompt=">> "):
-    """문자 단위 입력, cmd_prompt에 실시간 반영. Monitor OFF 시 직접 render."""
+    """문자 단위 입력, cmd_prompt에 실시간 반영. 화살표로 스크롤."""
     buf = ""
     prefix = header + "\n" + prompt if header else prompt
     node.cmd_prompt = prefix + buf
@@ -478,7 +612,15 @@ def read_line(node, header="", prompt=">> "):
             buf = buf[:-1]
         elif ch == '\x03':  # Ctrl+C
             raise KeyboardInterrupt
-        elif ch.isprintable():
+        elif ch == KEY_UP:
+            node.scroll_offset = max(0, node.scroll_offset - 1)
+        elif ch == KEY_DOWN:
+            node.scroll_offset += 1
+        elif ch == KEY_PGUP:
+            node.scroll_offset = max(0, node.scroll_offset - 10)
+        elif ch == KEY_PGDN:
+            node.scroll_offset += 10
+        elif len(ch) == 1 and ch.isprintable():
             buf += ch
         node.cmd_prompt = prefix + buf
         if not node.monitor_enabled:
@@ -519,6 +661,87 @@ def main(args=None):
 
                 elif cmd == 'm':
                     can_bus_node.toggle_monitor()
+
+                elif cmd == 'd':
+                    can_bus_node.toggle_decode()
+
+                elif cmd == 'db':
+                    # DBC 메뉴
+                    db_menu = "'f'=find 's'=select 'u'=unload 'q'=cancel"
+                    if can_bus_node.dbc_path:
+                        db_menu += f"  (loaded: {os.path.basename(can_bus_node.dbc_path)})"
+                    sel = read_line(can_bus_node, header=db_menu)
+
+                    if sel == 'f':
+                        # DBC 파일 검색
+                        path = read_line(can_bus_node, header="Search path (e.g. /home/pbs or ~):")
+                        if path:
+                            can_bus_node.dbc_find(path)
+                    elif sel == 's':
+                        # DBC 파일 선택
+                        if not can_bus_node.dbc_files:
+                            can_bus_node.add_status("[WARN] No DBC files found. Use 'f' to find first.")
+                        else:
+                            file_list = "\n".join(f"  '{i}'={os.path.basename(f)}" for i, f in enumerate(can_bus_node.dbc_files))
+                            sel2 = read_line(can_bus_node, header=f"Select DBC file: 'q'=cancel\n{file_list}")
+                            if sel2 != 'q':
+                                try:
+                                    can_bus_node.dbc_load(can_bus_node.dbc_files[int(sel2)])
+                                except (ValueError, IndexError):
+                                    can_bus_node.add_status(f"[WARN] Unknown selection: {sel2}")
+                    elif sel == 'u':
+                        can_bus_node.dbc_unload()
+
+                elif cmd == 'ft':
+                    # 필터 메뉴
+                    ft_menu = "'c'=channel 'i'=id 'r'=clear 'q'=cancel"
+                    cur_filter = []
+                    if can_bus_node.filter_ch:
+                        cur_filter.append(f"ch={can_bus_node.filter_ch}")
+                    if can_bus_node.filter_ids:
+                        cur_filter.append(f"id={','.join(f'0x{i:03X}' for i in sorted(can_bus_node.filter_ids))}")
+                    if cur_filter:
+                        ft_menu += f"  (active: {' | '.join(cur_filter)})"
+                    sel = read_line(can_bus_node, header=ft_menu)
+
+                    if sel == 'c':
+                        keys = sorted(can_bus_node.user_logger.keys())
+                        ch_display = " ".join(f"'{i}'={ch}" for i, ch in enumerate(keys))
+                        sel2 = read_line(can_bus_node, header=f"Select channel: 'a'=all {ch_display}")
+                        if sel2 == 'a':
+                            can_bus_node.filter_ch = None
+                            can_bus_node.add_status("[FILTER] Channel filter cleared")
+                        else:
+                            try:
+                                can_bus_node.filter_ch = keys[int(sel2)]
+                                can_bus_node.add_status(f"[FILTER] Channel: {can_bus_node.filter_ch}")
+                            except (ValueError, IndexError):
+                                can_bus_node.add_status(f"[WARN] Unknown selection: {sel2}")
+                    elif sel == 'i':
+                        id_input = read_line(can_bus_node, header="ID filter (hex, comma-sep, e.g. 102,103,201) or 'a'=all:")
+                        if id_input == 'a':
+                            can_bus_node.filter_ids = None
+                            can_bus_node.add_status("[FILTER] ID filter cleared")
+                        else:
+                            try:
+                                ids = set()
+                                for part in id_input.replace(' ', '').split(','):
+                                    if '-' in part:
+                                        start, end = part.split('-', 1)
+                                        for i in range(int(start, 16), int(end, 16) + 1):
+                                            ids.add(i)
+                                    else:
+                                        ids.add(int(part, 16))
+                                can_bus_node.filter_ids = ids
+                                can_bus_node.add_status(f"[FILTER] IDs: {','.join(f'0x{i:03X}' for i in sorted(ids))}")
+                            except ValueError:
+                                can_bus_node.add_status(f"[WARN] Invalid ID format: {id_input}")
+                    elif sel == 'r':
+                        can_bus_node.filter_ch = None
+                        can_bus_node.filter_ids = None
+                        can_bus_node.add_status("[FILTER] All filters cleared")
+                    can_bus_node.scroll_offset = 0
+
                 elif cmd:
                     can_bus_node.add_status(f"[WARN] Unknown command: '{cmd}'")
             except Exception as e:
