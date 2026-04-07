@@ -86,6 +86,7 @@ class CAN_BusNode():
         self.monitor_enabled = True  # 'm' 토글
         self.status_msgs = []        # 하단 상태 메시지 버퍼
         self.cmd_prompt = ""         # 현재 커맨드 프롬프트 표시
+        self._term_size = os.get_terminal_size()  # 터미널 크기 추적
         self._lock = threading.Lock()
 
         # 스크립트 위치 기준으로 config 경로 결정
@@ -125,37 +126,23 @@ class CAN_BusNode():
                 self.monitor_data[channel] = {}
             self.monitor_data[channel][msg.arbitration_id] = msg
 
-    def _display_loop(self):
-        """200ms 주기로 화면 갱신"""
-        while True:
-            if self.monitor_enabled:
-                self._refresh()
-            time.sleep(0.2)
-
-    def _refresh(self):
-        """ANSI escape로 화면 클리어 후 현재 상태 출력"""
-        # lock은 스냅샷 복사할 때만 잡고 즉시 해제
+    def _build_body(self):
+        """상단 영역: 제목 + 로그 상태 + CAN 메시지 + Status"""
         with self._lock:
             snapshot = {ch: dict(ids) for ch, ids in self.monitor_data.items()}
             status_copy = list(self.status_msgs)
 
-        # 화면 출력은 lock 밖에서 (rcv_listener 차단 안 함)
         lines = []
-        lines.append("\033[2J\033[H")  # 화면 클리어 + 커서 홈
         lines.append("=== CAN Bus Monitor ===")
 
-        lines.append("'l'=start 'p'=pause 'r'=resume 'x'=stop 'm'=monitor off  Ctrl+C=exit")
-
-        # 채널별 사용자 로그 상태 표시
         if self.user_logger:
             state_map = {ToggleLogger.STOPPED: "STOPPED",
                          ToggleLogger.LOGGING: "LOGGING",
                          ToggleLogger.PAUSED:  "PAUSED"}
-            ch_states = " | ".join(f"{ch}: {state_map[lg.state]}" for ch, lg in self.user_logger.items())
+            ch_states = " | ".join(f"{ch}: {state_map[self.user_logger[ch].state]}" for ch in sorted(self.user_logger.keys()))
             lines.append(f" User Log: {ch_states}")
         lines.append("")
 
-        # 채널별 CAN 메시지 (ID 기준 최신 1건)
         for ch in sorted(snapshot.keys()):
             lines.append(f"--- {ch} ({len(snapshot[ch])} IDs) ---")
             for arb_id in sorted(snapshot[ch].keys()):
@@ -164,35 +151,103 @@ class CAN_BusNode():
                 lines.append(f"  {fd} 0x{arb_id:03X}  [{msg.dlc:2d}]  {msg.data.hex(' ')}")
             lines.append("")
 
-        # 상태 메시지
         if status_copy:
-            lines.append("--- Status ---")
-            for s in status_copy:
-                lines.append(s)
+            lines.append("--- Status --- " + status_copy[-1])
+            if len(status_copy) >= 2:
+                lines.append("              " + status_copy[-2])
             lines.append("")
 
-        # 커맨드 영역
+        return lines
+
+    def _build_body_off(self):
+        """Monitor OFF 시 상단 영역: 로그 상태 + Status"""
+        with self._lock:
+            status_copy = list(self.status_msgs)
+
+        lines = []
+        lines.append("Monitor OFF")
+
+        if self.user_logger:
+            state_map = {ToggleLogger.STOPPED: "STOPPED",
+                         ToggleLogger.LOGGING: "LOGGING",
+                         ToggleLogger.PAUSED:  "PAUSED"}
+            ch_states = " | ".join(f"{ch}: {state_map[self.user_logger[ch].state]}" for ch in sorted(self.user_logger.keys()))
+            lines.append(f" User Log: {ch_states}")
+        lines.append("")
+
+        if status_copy:
+            lines.append("--- Status --- " + status_copy[-1])
+            if len(status_copy) >= 2:
+                lines.append("              " + status_copy[-2])
+            lines.append("")
+
+        return lines
+
+    def _build_footer(self):
+        """하단 영역: Command + 키 도움말 + 프롬프트"""
+        monitor_key = "'m'=monitor on" if not self.monitor_enabled else "'m'=monitor off"
+        lines = []
         lines.append("--- Command ---")
+        lines.append(f"'l'=start 'p'=pause 'r'=resume 'x'=stop {monitor_key}  Ctrl+C=exit")
         if self.cmd_prompt:
             lines.append(self.cmd_prompt)
         lines.append("")
+        return lines
 
-        sys.stdout.write("\n".join(lines))
+    def _render(self, body_lines, footer_lines):
+        """body + footer를 터미널에 출력 (높이 초과 시 body 위를 자름)"""
+        try:
+            cols, rows = os.get_terminal_size()
+        except OSError:
+            cols, rows = 80, 24
+
+        def calc_rows(line):
+            return max(1, (len(line) + cols - 1) // cols) if line else 1
+
+        max_rows = rows - 1
+
+        footer_total = sum(calc_rows(l) for l in footer_lines)
+        body_budget = max_rows - footer_total
+
+        body_output = []
+        body_used = 0
+        for line in reversed(body_lines):
+            line_rows = calc_rows(line)
+            if body_used + line_rows > body_budget:
+                break
+            body_output.append(line)
+            body_used += line_rows
+        body_output.reverse()
+
+        output = "\033[H"
+        for line in body_output:
+            output += line + "\033[K\n"
+        for line in footer_lines:
+            output += line + "\033[K\n"
+        output += "\033[J"
+
+        sys.stdout.write(output)
         sys.stdout.flush()
+
+    def _display_loop(self):
+        """50ms 주기로 화면 갱신"""
+        while True:
+            if self.monitor_enabled:
+                self._render(self._build_body(), self._build_footer())
+            time.sleep(0.05)
+
+    def render_now(self):
+        """즉시 화면 갱신 (Monitor ON/OFF 모두 대응)"""
+        if self.monitor_enabled:
+            self._render(self._build_body(), self._build_footer())
+        else:
+            self._render(self._build_body_off(), self._build_footer())
 
     def toggle_monitor(self):
         """모니터 화면 on/off 토글"""
         self.monitor_enabled = not self.monitor_enabled
-        if not self.monitor_enabled:
-            # 화면 정리 후 커맨드 모드 표시
-            sys.stdout.write("\033[2J\033[H")
-            sys.stdout.write("Monitor OFF\n")
-            sys.stdout.write("'l'=start 'p'=pause 'r'=resume 'x'=stop 'm'=monitor on  Ctrl+C=exit\n\n")
-            with self._lock:
-                for s in self.status_msgs:
-                    sys.stdout.write(s + "\n")
-            sys.stdout.flush()
         self.add_status(f"[INFO] Monitor {'ON' if self.monitor_enabled else 'OFF'}")
+        self.render_now()
 
     # ── CAN 설정 ──
 
@@ -408,10 +463,12 @@ def raw_input_char():
 
 
 def read_line(node, header="", prompt=">> "):
-    """문자 단위 입력, cmd_prompt에 실시간 반영. header는 입력줄 위에 표시."""
+    """문자 단위 입력, cmd_prompt에 실시간 반영. Monitor OFF 시 직접 render."""
     buf = ""
     prefix = header + "\n" + prompt if header else prompt
     node.cmd_prompt = prefix + buf
+    if not node.monitor_enabled:
+        node.render_now()
     while True:
         ch = raw_input_char()
         if ch == '\n' or ch == '\r':
@@ -424,6 +481,8 @@ def read_line(node, header="", prompt=">> "):
         elif ch.isprintable():
             buf += ch
         node.cmd_prompt = prefix + buf
+        if not node.monitor_enabled:
+            node.render_now()
 
 
 def main(args=None):
@@ -441,7 +500,7 @@ def main(args=None):
                     keys = sorted(can_bus_node.user_logger.keys())
                     ch_map = {str(i): ch for i, ch in enumerate(keys)}
                     ch_display = " ".join(f"'{i}'={ch}" for i, ch in enumerate(keys))
-                    prompt_msg = f"[USER LOG] {action_names[cmd]} Channel : 'a'=all {ch_display} 'q'=cancel"
+                    prompt_msg = f"Select {action_names[cmd]} Channel : 'a'=all {ch_display} 'q'=cancel"
 
                     while True:
                         sel = read_line(can_bus_node, header=prompt_msg)
@@ -460,6 +519,8 @@ def main(args=None):
 
                 elif cmd == 'm':
                     can_bus_node.toggle_monitor()
+                elif cmd:
+                    can_bus_node.add_status(f"[WARN] Unknown command: '{cmd}'")
             except Exception as e:
                 can_bus_node.add_status(f"[ERROR] {e}")
     except KeyboardInterrupt:
