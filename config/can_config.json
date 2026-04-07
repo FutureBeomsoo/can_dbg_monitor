@@ -1,0 +1,45 @@
+{
+    "channel0" :
+    {
+        "asyncio": true,
+        "can_bus": "vcan0",
+        "baudrate": 500000,
+        "fd": true,
+        "data_bitrate": 2000000,
+        "receive_own_messages" : false,
+        "redirect_reader" : true,
+        "redirect_channel" : ["channel1"],
+        "default_log" :
+        {
+            "log_file_name": "rg3_ev_channel0_default",
+            "log_path": "/home/pbs/Documents"
+        },
+        "user_log" :
+        {
+            "log_file_name": "rg3_ev_channel0_user",
+            "log_path": "/home/pbs/Documents"
+        }
+    },
+
+    "channel1" :
+    {
+        "asyncio": true,
+        "can_bus": "vcan1",
+        "baudrate": 500000,
+        "fd": true,
+        "data_bitrate": 2000000,
+        "receive_own_messages" : false,
+        "redirect_reader" : true,
+        "redirect_channel" : ["channel0"],
+        "default_log" :
+        {
+            "log_file_name": "rg3_ev_channel1_default",
+            "log_path": "/home/pbs/Documents"
+        },
+        "user_log" :
+        {
+            "log_file_name": "rg3_ev_channel1_user",
+            "log_path": "/home/pbs/Documents"
+        }
+    }
+}
