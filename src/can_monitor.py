@@ -1,7 +1,9 @@
 # import Library
 import os
+import sys
 from pathlib import Path
 import json
+import gc
 
 from functools import partial
 
@@ -12,6 +14,9 @@ import can
 import asyncio
 
 import threading
+
+# 순환 GC 비활성화 — 포워딩 실시간성 확보 (참조 카운팅으로 메모리 해제)
+gc.disable()
 
 
 class ToggleLogger(can.Listener):
@@ -76,9 +81,12 @@ class CAN_BusNode():
         self.listener = {}
         self.notifiler = {}
 
-        self.btn_rising_edge = {}
-        self.button_pre = {}
-        self.spoofing_en = False
+        # 모니터 디스플레이
+        self.monitor_data = {}       # {ch: {arb_id: msg}}
+        self.monitor_enabled = True  # 'm' 토글
+        self.status_msgs = []        # 하단 상태 메시지 버퍼
+        self.cmd_prompt = ""         # 현재 커맨드 프롬프트 표시
+        self._lock = threading.Lock()
 
         # 스크립트 위치 기준으로 config 경로 결정
         base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -89,21 +97,110 @@ class CAN_BusNode():
 
         self.can_config()
 
+        # 디스플레이 갱신 스레드 시작
+        self._display_thread = threading.Thread(target=self._display_loop, daemon=True)
+        self._display_thread.start()
+
+    # ── 유틸리티 ──
+
     def check_sum_8xor(self, data):
         result = 0
         for i in data:
             result ^= i
         return result
 
+    def add_status(self, text):
+        """상태 메시지를 버퍼에 추가 (최대 10개 유지)"""
+        with self._lock:
+            self.status_msgs.append(text)
+            if len(self.status_msgs) > 10:
+                self.status_msgs.pop(0)
+
+    # ── 모니터 디스플레이 ──
+
     def rcv_listener(self, msg, channel):
-        fd_flag = " FD" if msg.is_fd else ""
-        print(f"[{channel}]{fd_flag} ID=0x{msg.arbitration_id:03X} DLC={msg.dlc} Data={msg.data.hex(' ')}")
+        """수신 메시지를 채널/ID별 dict에 저장"""
+        with self._lock:
+            if channel not in self.monitor_data:
+                self.monitor_data[channel] = {}
+            self.monitor_data[channel][msg.arbitration_id] = msg
+
+    def _display_loop(self):
+        """200ms 주기로 화면 갱신"""
+        while True:
+            if self.monitor_enabled:
+                self._refresh()
+            time.sleep(0.2)
+
+    def _refresh(self):
+        """ANSI escape로 화면 클리어 후 현재 상태 출력"""
+        # lock은 스냅샷 복사할 때만 잡고 즉시 해제
+        with self._lock:
+            snapshot = {ch: dict(ids) for ch, ids in self.monitor_data.items()}
+            status_copy = list(self.status_msgs)
+
+        # 화면 출력은 lock 밖에서 (rcv_listener 차단 안 함)
+        lines = []
+        lines.append("\033[2J\033[H")  # 화면 클리어 + 커서 홈
+        lines.append("=== CAN Bus Monitor ===")
+
+        lines.append("'l'=start 'p'=pause 'r'=resume 'x'=stop 'm'=monitor off  Ctrl+C=exit")
+
+        # 채널별 사용자 로그 상태 표시
+        if self.user_logger:
+            state_map = {ToggleLogger.STOPPED: "STOPPED",
+                         ToggleLogger.LOGGING: "LOGGING",
+                         ToggleLogger.PAUSED:  "PAUSED"}
+            ch_states = " | ".join(f"{ch}: {state_map[lg.state]}" for ch, lg in self.user_logger.items())
+            lines.append(f" User Log: {ch_states}")
+        lines.append("")
+
+        # 채널별 CAN 메시지 (ID 기준 최신 1건)
+        for ch in sorted(snapshot.keys()):
+            lines.append(f"--- {ch} ({len(snapshot[ch])} IDs) ---")
+            for arb_id in sorted(snapshot[ch].keys()):
+                msg = snapshot[ch][arb_id]
+                fd = "FD" if msg.is_fd else "  "
+                lines.append(f"  {fd} 0x{arb_id:03X}  [{msg.dlc:2d}]  {msg.data.hex(' ')}")
+            lines.append("")
+
+        # 상태 메시지
+        if status_copy:
+            lines.append("--- Status ---")
+            for s in status_copy:
+                lines.append(s)
+            lines.append("")
+
+        # 커맨드 영역
+        lines.append("--- Command ---")
+        if self.cmd_prompt:
+            lines.append(self.cmd_prompt)
+        lines.append("")
+
+        sys.stdout.write("\n".join(lines))
+        sys.stdout.flush()
+
+    def toggle_monitor(self):
+        """모니터 화면 on/off 토글"""
+        self.monitor_enabled = not self.monitor_enabled
+        if not self.monitor_enabled:
+            # 화면 정리 후 커맨드 모드 표시
+            sys.stdout.write("\033[2J\033[H")
+            sys.stdout.write("Monitor OFF\n")
+            sys.stdout.write("'l'=start 'p'=pause 'r'=resume 'x'=stop 'm'=monitor on  Ctrl+C=exit\n\n")
+            with self._lock:
+                for s in self.status_msgs:
+                    sys.stdout.write(s + "\n")
+            sys.stdout.flush()
+        self.add_status(f"[INFO] Monitor {'ON' if self.monitor_enabled else 'OFF'}")
+
+    # ── CAN 설정 ──
 
     def can_config(self):
 
         # 1단계: 모든 채널의 bus를 먼저 생성 (Race Condition 방지)
         for ch in self.can_param:
-            print(f"{ch} Bus Configuration")
+            self.add_status(f"{ch} Bus Configuration")
             param = self.can_param[ch]
             self.bus[ch] = can.ThreadSafeBus(
                 interface='socketcan',
@@ -117,11 +214,8 @@ class CAN_BusNode():
         # 2단계: 모든 bus 생성 완료 후 receiver 스레드 시작
         rcv = {}
         for ch in self.can_param:
-            print(f"{ch} Receiver Configuration")
+            self.add_status(f"{ch} Receiver Configuration")
             param = self.can_param[ch]
-
-            # Setting - Database ( DBC ) file Load.
-            # self.load_database(ch,param)
 
             # Setting - Set Receiver ( Notifier & Listener)
             rcv[ch] = threading.Thread(target=self.set_receiver, args=[ch, param])
@@ -194,6 +288,8 @@ class CAN_BusNode():
 
         return found_path
 
+    # ── 수신 / 리스너 ──
+
     async def run_asyncio(self, ch, param):
 
         task1 = asyncio.create_task(self.set_asyncnotifier(ch, param))
@@ -205,7 +301,7 @@ class CAN_BusNode():
         # 상시 로거 (프로그램 시작 ~ 종료)
         default_log_path = self.get_path(param["default_log"])
         self.default_logger[ch] = can.Logger(default_log_path)
-        print(f"[DEFAULT LOG] [{ch}] → {default_log_path}")
+        self.add_status(f"[DEFAULT LOG] [{ch}] → {default_log_path}")
 
         # 사용자 로거 (l/p/r/x 제어)
         self.user_logger[ch] = ToggleLogger(param["user_log"], self.get_path)
@@ -223,7 +319,7 @@ class CAN_BusNode():
             self.listener[ch] = [partial(self.rcv_listener, channel=ch), self.reader[ch], self.default_logger[ch], self.user_logger[ch]] + redirect_reader
             self.notifiler[ch] = can.Notifier(self.bus[ch], self.listener[ch])
 
-            print(f"[{ch}] run_normal_notifier")
+            self.add_status(f"[{ch}] run_normal_notifier")
             while True:
                 time.sleep(1)
 
@@ -239,45 +335,41 @@ class CAN_BusNode():
         self.listener[ch] = [partial(self.rcv_listener, channel=ch), self.reader[ch], self.default_logger[ch], self.user_logger[ch]] + redirect_reader
         self.notifiler[ch] = can.Notifier(self.bus[ch], self.listener[ch], loop=asyncio.get_running_loop())
 
-        print(f"[{ch}] run_async_notifier")
+        self.add_status(f"[{ch}] run_async_notifier")
         while True:
             await asyncio.sleep(1)
 
-    def log_start(self):
-        sample = next(iter(self.user_logger.values()))
-        if sample.state != ToggleLogger.STOPPED:
-            print("[WARN] User logging already active. Stop first ('x') before starting a new log.")
-            return
-        for ch in self.user_logger:
-            self.user_logger[ch].start()
-            print(f"[USER LOG] [{ch}] Start → {self.user_logger[ch]._log_path}")
+    # ── 사용자 로깅 제어 ──
 
-    def log_pause(self):
-        sample = next(iter(self.user_logger.values()))
-        if sample.state != ToggleLogger.LOGGING:
-            print("[WARN] Cannot pause. User logging is not running.")
-            return
-        for ch in self.user_logger:
-            self.user_logger[ch].pause()
-        print("[USER LOG] Paused")
+    def log_cmd(self, action, ch):
+        """채널별 사용자 로깅 제어"""
+        lg = self.user_logger[ch]
+        if action == 'l':
+            if lg.state != ToggleLogger.STOPPED:
+                self.add_status(f"[WARN] [{ch}] Already active. Stop first ('x').")
+                return
+            lg.start()
+            self.add_status(f"[USER LOG] [{ch}] Start → {lg._log_path}")
+        elif action == 'p':
+            if lg.state != ToggleLogger.LOGGING:
+                self.add_status(f"[WARN] [{ch}] Not running.")
+                return
+            lg.pause()
+            self.add_status(f"[USER LOG] [{ch}] Paused")
+        elif action == 'r':
+            if lg.state != ToggleLogger.PAUSED:
+                self.add_status(f"[WARN] [{ch}] Not paused.")
+                return
+            lg.resume()
+            self.add_status(f"[USER LOG] [{ch}] Resumed")
+        elif action == 'x':
+            if lg.state == ToggleLogger.STOPPED:
+                self.add_status(f"[WARN] [{ch}] Already stopped.")
+                return
+            lg.stop()
+            self.add_status(f"[USER LOG] [{ch}] Stopped (file closed)")
 
-    def log_resume(self):
-        sample = next(iter(self.user_logger.values()))
-        if sample.state != ToggleLogger.PAUSED:
-            print("[WARN] Cannot resume. User logging is not paused.")
-            return
-        for ch in self.user_logger:
-            self.user_logger[ch].resume()
-        print("[USER LOG] Resumed")
-
-    def log_stop(self):
-        sample = next(iter(self.user_logger.values()))
-        if sample.state == ToggleLogger.STOPPED:
-            print("[WARN] User logging is already stopped.")
-            return
-        for ch in self.user_logger:
-            self.user_logger[ch].stop()
-        print("[USER LOG] Stopped (file closed)")
+    # ── 로그 경로 ──
 
     def get_path(self, param):
 
@@ -301,28 +393,79 @@ class CAN_BusNode():
         return log_file_path
 
 
+def raw_input_char():
+    """터미널에서 문자 1개를 즉시 읽기 (에코 없음)"""
+    import termios
+    import tty
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        ch = sys.stdin.read(1)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    return ch
+
+
+def read_line(node, header="", prompt=">> "):
+    """문자 단위 입력, cmd_prompt에 실시간 반영. header는 입력줄 위에 표시."""
+    buf = ""
+    prefix = header + "\n" + prompt if header else prompt
+    node.cmd_prompt = prefix + buf
+    while True:
+        ch = raw_input_char()
+        if ch == '\n' or ch == '\r':
+            node.cmd_prompt = ""
+            return buf.strip().lower()
+        elif ch == '\x7f' or ch == '\x08':  # Backspace
+            buf = buf[:-1]
+        elif ch == '\x03':  # Ctrl+C
+            raise KeyboardInterrupt
+        elif ch.isprintable():
+            buf += ch
+        node.cmd_prompt = prefix + buf
+
+
 def main(args=None):
 
     can_bus_node = CAN_BusNode()
 
-    print("[INFO] Commands: 'l'=start, 'p'=pause, 'r'=resume, 'x'=stop, Ctrl+C=exit")
+    action_names = {'l': 'Start', 'p': 'Pause', 'r': 'Resume', 'x': 'Stop'}
 
     try:
         while True:
-            cmd = input().strip().lower()
+            can_bus_node.cmd_prompt = ">> "
+            cmd = read_line(can_bus_node)
             try:
-                if cmd == 'l':
-                    can_bus_node.log_start()
-                elif cmd == 'p':
-                    can_bus_node.log_pause()
-                elif cmd == 'r':
-                    can_bus_node.log_resume()
-                elif cmd == 'x':
-                    can_bus_node.log_stop()
+                if cmd in ('l', 'p', 'r', 'x'):
+                    keys = sorted(can_bus_node.user_logger.keys())
+                    ch_map = {str(i): ch for i, ch in enumerate(keys)}
+                    ch_display = " ".join(f"'{i}'={ch}" for i, ch in enumerate(keys))
+                    prompt_msg = f"[USER LOG] {action_names[cmd]} Channel : 'a'=all {ch_display} 'q'=cancel"
+
+                    while True:
+                        sel = read_line(can_bus_node, header=prompt_msg)
+
+                        if sel == 'q':
+                            break
+                        elif sel == 'a':
+                            for ch in keys:
+                                can_bus_node.log_cmd(cmd, ch)
+                            break
+                        elif sel in ch_map:
+                            can_bus_node.log_cmd(cmd, ch_map[sel])
+                            break
+                        else:
+                            can_bus_node.add_status(f"[WARN] Unknown selection: {sel}")
+
+                elif cmd == 'm':
+                    can_bus_node.toggle_monitor()
             except Exception as e:
-                print(f"[ERROR] {e}")
-    except (KeyboardInterrupt, EOFError):
-        print("\n[INFO] Shutting down...")
+                can_bus_node.add_status(f"[ERROR] {e}")
+    except KeyboardInterrupt:
+        can_bus_node.monitor_enabled = False
+        sys.stdout.write("\033[2J\033[H")
+        print("[INFO] Shutting down...")
         for ch in can_bus_node.notifiler:
             can_bus_node.notifiler[ch].stop()
         for ch in can_bus_node.user_logger:

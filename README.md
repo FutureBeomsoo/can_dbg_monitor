@@ -139,7 +139,7 @@ bash vcan_set.sh
 | 항목 | 설명 |
 |------|------|
 | `default_log` | 상시 로그 — 프로그램 시작 시 자동 생성, 종료 시 자동 저장 |
-| `user_log` | 사용자 로그 — `l`/`p`/`r`/`x` 키로 수동 제어 |
+| `user_log` | 사용자 로그 — 수동 제어 (시작/일시정지/재개/정지) |
 
 각 로그 객체의 하위 항목:
 
@@ -159,39 +159,74 @@ source .venv/bin/activate
 python src/can_monitor.py
 ```
 
-### 실행 출력 예시
+## 모니터 화면
+
+실행 시 200ms 주기로 화면이 갱신되며, CAN 메시지와 상태 정보를 실시간으로 표시합니다.
 
 ```
-channel0 Bus Configuration
-channel1 Bus Configuration
-channel0 Receiver Configuration
+=== CAN Bus Monitor ===
+'l'=start 'p'=pause 'r'=resume 'x'=stop 'm'=monitor off  Ctrl+C=exit
+ User Log: channel0: STOPPED | channel1: STOPPED
+
+--- channel0 (3 IDs) ---
+  FD 0x0A7  [32]  89 f7 46 69 54 23 55 0d ...
+  FD 0x0A8  [32]  00 f4 b5 4f c2 0b f1 5e ...
+  FD 0x0A9  [32]  77 70 ef 41 17 4e a2 17 ...
+
+--- channel1 (2 IDs) ---
+  FD 0x123  [32]  ea 08 11 6d 79 71 0b 4b ...
+  FD 0x322  [32]  7a 85 bd 73 70 6a 14 43 ...
+
+--- Status ---
 [DEFAULT LOG] [channel0] → .../rg3_ev_channel0_default_143022.log
-channel1 Receiver Configuration
 [DEFAULT LOG] [channel1] → .../rg3_ev_channel1_default_143022.log
 [channel0] run_async_notifier
 [channel1] run_async_notifier
-[INFO] Commands: 'l'=start, 'p'=pause, 'r'=resume, 'x'=stop, Ctrl+C=exit
-[channel0] FD ID=0x123 DLC=8 Data=01 02 03 04 05 06 07 08
-[channel1] ID=0x456 DLC=4 Data=aa bb cc dd
+
+--- Command ---
+>> _
 ```
 
-### 로깅
+### 모니터 토글 (`m`)
 
-#### 상시 로그 (default_log)
+`m` + Enter로 모니터 화면을 on/off 전환합니다.
+
+- **Monitor ON** (기본) — 200ms 주기로 화면 갱신, CAN ID별 최신 메시지 표시
+- **Monitor OFF** — 화면 갱신 중지, 커맨드 입력이 잘 보임
+
+모니터 상태와 관계없이 로깅/포워딩은 항상 동작합니다.
+
+## 로깅
+
+### 상시 로그 (default_log)
 
 프로그램 시작 시 자동으로 로그 파일이 생성되어 모든 메시지가 기록됩니다. 프로그램 종료(`Ctrl+C`) 시 자동으로 파일이 닫히고 저장됩니다. 별도 조작이 필요 없습니다.
 
-#### 사용자 로그 (user_log)
+### 사용자 로그 (user_log)
 
-실행 중 키 입력으로 제어합니다. 모니터링(터미널 출력)과 포워딩은 사용자 로그 상태와 무관하게 항상 동작합니다.
+2단계 커맨드 입력으로 **채널별** 로깅을 제어합니다.
 
-| 키 | 동작 | 설명 |
-|----|------|------|
-| `l` | 시작 | 새 로그 파일 생성 후 로깅 시작 (정지 상태에서만 동작) |
-| `p` | 일시정지 | 파일을 유지한 채 로깅 정지 |
-| `r` | 재개 | 기존 파일에 로깅 재시작 |
-| `x` | 정지 | 파일 닫기 + 로깅 완전 정지 |
-| `Ctrl+C` | 종료 | 프로그램 종료 (상시 로그 + 사용자 로그 모두 자동 저장) |
+#### 1단계: 동작 선택
+
+| 키 | 동작 |
+|----|------|
+| `l` | 시작 — 새 로그 파일 생성 후 로깅 시작 (정지 상태에서만) |
+| `p` | 일시정지 — 파일 유지한 채 로깅 정지 |
+| `r` | 재개 — 기존 파일에 로깅 재시작 |
+| `x` | 정지 — 파일 닫기 + 로깅 완전 정지 |
+
+#### 2단계: 채널 선택
+
+| 키 | 동작 |
+|----|------|
+| `a` | 전체 채널 |
+| `0` | channel0 (정렬 순서 기준) |
+| `1` | channel1 |
+| `q` | 취소 — 1단계로 돌아감 |
+
+잘못된 값 입력 시 경고 후 다시 채널 선택을 묻습니다.
+
+#### 상태 전이
 
 ```
          'l'                  'p'                 'x'
@@ -203,20 +238,29 @@ STOPPED ────→ LOGGING ────→ PAUSED ────→ STOPPED
 LOGGING ────────────────────────→ STOPPED
 ```
 
-사용 예시:
+#### 사용 예시
 
 ```
-l                                                    ← 사용자 로깅 시작
-[USER LOG] [channel0] Start → .../rg3_ev_channel0_user_143055.log
-[USER LOG] [channel1] Start → .../rg3_ev_channel1_user_143055.log
-p                                                    ← 일시정지
-[USER LOG] Paused
-r                                                    ← 재개
-[USER LOG] Resumed
-x                                                    ← 정지 (파일 닫기)
-[USER LOG] Stopped (file closed)
-l                                                    ← 새 파일로 다시 시작
-[USER LOG] [channel0] Start → .../rg3_ev_channel0_user_144510.log
+--- Command ---
+>> l                                                    ← 1단계: 시작 선택
+
+--- Command ---
+[USER LOG] Start Channel : 'a'=all '0'=channel0 '1'=channel1 'q'=cancel
+>> 1                                                    ← 2단계: channel1 선택
+
+--- Status ---
+[USER LOG] [channel1] Start → .../rg3_ev_channel1_user_225402.log
+
+--- Command ---
+>> x                                                    ← 1단계: 정지 선택
+
+--- Command ---
+[USER LOG] Stop Channel : 'a'=all '0'=channel0 '1'=channel1 'q'=cancel
+>> a                                                    ← 2단계: 전체 정지
+
+--- Status ---
+[USER LOG] [channel0] Already stopped.
+[USER LOG] [channel1] Stopped (file closed)
 ```
 
 ### 종료
@@ -250,20 +294,39 @@ l                                                    ← 새 파일로 다시 �
 └── rg3_ev_channel0_user/                          ← 사용자 로그
     └── 20260407/
         ├── rg3_ev_channel0_user_143055.log        ← 첫 번째 세션
-        └── rg3_ev_channel0_user_144510.log        ← 두 번째 세션
+        └── rg3_ev_channel0_user_225402.log        ← 두 번째 세션
 ```
 
 ## 동작 방식
 
+### 메시지 처리 흐름
+
+```
+커널 RX 버퍼 → Notifier → rcv_listener     (모니터 화면용 dict 저장)
+                        → default_logger   (상시 로그 파일 기록)
+                        → user_logger      (사용자 로그, 상태에 따라 기록)
+                        → RedirectReader   (상대 채널 Bus 커널 TX 큐로 포워딩)
+```
+
+### 스레드 구조
+
+```
+[메인 스레드]             [수신 스레드 ch0/ch1]    [디스플레이 스레드]
+ 커맨드 입력 처리          Notifier 루프            200ms 주기 화면 갱신
+ read_line()              rcv_listener             _refresh()
+ log_cmd()                logger → RedirectReader
+```
+
+- 메인 스레드의 입력/로깅 제어는 CAN 수신/포워딩에 영향 없음 (별도 스레드)
+- `_lock`은 `monitor_data` dict의 동시 접근 보호용 (스냅샷 복사 시에만 잠금)
+- `gc.disable()`로 Python GC 일시정지 방지 — 포워딩 실시간성 확보
+
+### 초기화 순서
+
 1. `can_config.json`을 읽어 채널 설정을 로드
 2. 모든 채널의 `ThreadSafeBus`를 먼저 생성 (채널 간 참조 시 Race Condition 방지)
 3. 채널별로 수신 스레드를 생성하여 Notifier 시작
-4. 각 Notifier는 메시지 수신 시 다음 Listener를 순차 실행:
-   - `rcv_listener` — 터미널에 실시간 출력 (채널, CAN ID, DLC, Data)
-   - `BufferedReader` / `AsyncBufferedReader` — 수신 메시지 버퍼링
-   - `default_logger` — 상시 로그 파일에 메시지 기록 (항상 활성)
-   - `user_logger` (ToggleLogger) — 사용자 로그, `l`/`p`/`r`/`x`로 제어
-   - `RedirectReader` — `redirect_reader: true` 시 상대 채널 Bus로 메시지 전송
+4. 디스플레이 갱신 스레드 시작
 
 ## 테스트
 
@@ -280,9 +343,8 @@ cansend vcan0 123#0102030405060708
 # 터미널 3: vcan1에서 포워딩된 메시지 확인
 candump vcan1
 
-# 반대 방향도 동일
-cansend vcan1 456#AABBCCDD
-candump vcan0
+# CAN FD 프레임 전송 테스트 (64byte)
+cansend vcan0 123##1.00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF
 ```
 
 `can-utils` 패키지가 필요합니다:
@@ -290,4 +352,3 @@ candump vcan0
 ```bash
 sudo apt install can-utils
 ```
-# can_dbg_monitor
